@@ -1,6 +1,6 @@
 //! sixng: command-line front end (machine-readable JSON on stdout,
 //! NDJSON progress events on stderr).
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use clap::{Parser, Subcommand};
 use serde_json::json;
 use sixng_core::classify::Kind;
@@ -376,6 +376,18 @@ enum Cmd {
         filter: FilterArgs,
         #[command(flatten)]
         out: OutArgs,
+    },
+    /// Export an exact physical drawable LOD, preserving winding and draw identity.
+    ExtractGeometry {
+        archive: String,
+        /// Exact entry ID as printed by list/find.
+        entry_id: String,
+        /// Physical drawable slot (0–3). A missing slot is an error.
+        #[arg(long, value_parser = clap::value_parser!(u8).range(0..=3))]
+        lod: u8,
+        /// New GLB file. Draw provenance is embedded and printed as JSON.
+        #[arg(long, short)]
+        out: PathBuf,
     },
     /// Extract a built-in category: textures, map, vehicles, meta.
     ExtractCategory {
@@ -2593,6 +2605,19 @@ fn run(cli: &Cli, out: &Out) -> Result<()> {
             let selected = flt.select_exports(&ix)?;
             let sel: Vec<_> = selected.iter().collect();
             do_export(&ws, &a, &ix, &sel, oa, pr, out)?;
+        }
+        Cmd::ExtractGeometry { archive, entry_id, lod, out: path } => {
+            let a = ws.resolve(archive)?;
+            let ix = ws.load_index(&a)?;
+            let mut matching = ix.entries.iter().filter(|entry| entry.id == *entry_id);
+            let e = matching.next().with_context(|| format!("entry ID {entry_id:?} not found in {}", a.id))?;
+            anyhow::ensure!(matching.next().is_none(), "entry ID {entry_id:?} is ambiguous in {}", a.id);
+            let rtype = e.rtype.as_deref().filter(|r| matches!(*r, "dr" | "ft"))
+                .context("extract-geometry accepts only ordinary drawable (dr) and fragment (ft) entries")?;
+            let resource = sixng_core::resource::Resource::load(&a.path, e)?;
+            let (glb, report) = sixng_core::strict_geometry::export(&resource, rtype, &a.id, entry_id, usize::from(*lod))?;
+            std::fs::File::options().write(true).create_new(true).open(path)?.write_all(&glb)?;
+            out.print(&json!({"ok": true, "archive": a.id, "output": path, "strict_geometry": report}));
         }
         Cmd::ExtractCategory { category, name, limit, out: oa } => {
             let parts = export::category(category)?;
@@ -8494,6 +8519,22 @@ fn heightmap_check(m: &sixng_core::heightmap::HeightMap, dir: &std::path::Path) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cli_parses_strict_geometry_only_with_an_explicit_physical_slot() {
+        let args = ["sixng", "extract-geometry", "levels.rpf", "original_fixture", "--out", "slot1.glb"];
+        assert!(Cli::try_parse_from(args).is_err());
+        let parse = |slot| Cli::try_parse_from(args.into_iter().chain(["--lod", slot]));
+        let parsed = parse("1").unwrap();
+        let Some(Cmd::ExtractGeometry { entry_id, lod, out, .. }) = parsed.cmd else {
+            panic!("incorrect command");
+        };
+        assert_eq!(entry_id, "original_fixture");
+        assert_eq!(lod, 1);
+        assert_eq!(out, PathBuf::from("slot1.glb"));
+        assert!(parse("all").is_err());
+        assert!(parse("4").is_err());
+    }
 
     #[test]
     fn cli_parses_bake_res_across_export_subcommands() {

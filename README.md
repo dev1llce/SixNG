@@ -13,6 +13,34 @@ There is one Rust core library with two front ends:
 - `sixng-gui`: a desktop app to open an install, browse and search it,
   preview items and extract a selection.
 
+### Exact drawable geometry export
+
+For geometry comparison, use an indexed drawable (`.#dr`) or fragment
+(`.#ft`) entry ID from `sixng list` or `sixng find`. Specify one physical
+drawable slot from 0 through 3.
+
+```text
+sixng --game "<game folder>" extract-geometry levels.rpf <entry-id> --lod 1 --out lod1.glb
+```
+
+The command reads the selected entry's main drawable. A missing or invalid
+slot is an error. It does not substitute another slot, enumerate sibling
+files, assemble a vehicle, or include embedded drawables. Output is a new
+GLB. The JSON result and GLB scene extras include the requested and actual
+slot, available slot tables, plus each draw's original model and geometry
+offsets, ordinal, shader index, and render mask.
+
+The exporter keeps triangle order and winding, including index-degenerate
+triangles, and decodes stored normals without rebuilding them. It applies
+the position-axis order declared by the buffer and the usual Y-up GLB
+conversion. Missing normals are left absent. Unknown axis modes, broken
+indices, invalid stored normals, and unsupported packed geometry cause an
+error before the GLB is created. Float-position geometry and drawable
+dictionaries are outside this mode. The GLB is intended for inspecting the
+stored mesh and supported UV and colour streams. Materials, textures,
+tangents, skinning, and animations are omitted. The regular `extract`
+command and the GUI keep their existing behaviour.
+
 > **Game data never goes in git.** Indexes, extracted output and scratch
 > files all go under `work/` (or any `--out` you choose). `work/` and every
 > `*.png/*.dds/*.glb` file are in `.gitignore`.

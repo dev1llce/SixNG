@@ -48,6 +48,7 @@ pub mod skinoverlay;
 pub mod skinspec;
 pub mod batches;
 pub mod drawable;
+pub mod strict_geometry;
 pub mod export;
 pub mod fabric;
 pub mod furlink;

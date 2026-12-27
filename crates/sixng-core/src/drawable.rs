@@ -17,7 +17,7 @@ pub struct DictMember {
 }
 
 /// Resolve and validate one drawable LOD entry and its model pointer array.
-fn lod_models(r: &Resource, root: usize, lod: usize) -> Option<Vec<usize>> {
+pub(crate) fn lod_models(r: &Resource, root: usize, lod: usize) -> Option<Vec<usize>> {
     let entry = r.sys_off(r.u64(root + 0x50 + 8 * lod))?;
     if entry + 16 > r.sys.len() {
         return None;
@@ -713,6 +713,10 @@ fn octa8_decode(w: u32) -> [f32; 3] {
 /// remap start stays 16-bit and wraps there, so it is unwrapped along the
 /// (ascending) meshlet order.
 pub fn decode_meshlets(ib: &[u8], vertex_count: usize) -> (Vec<u32>, usize) {
+    decode_meshlets_with(ib, vertex_count, false)
+}
+
+fn decode_meshlets_with(ib: &[u8], vertex_count: usize, preserve_indices: bool) -> (Vec<u32>, usize) {
     let u16at = |o: usize| ib.get(o..o + 2).map(|x| u16::from_le_bytes([x[0], x[1]]) as usize);
     let u32at = |o: usize| ib.get(o..o + 4).map(|x| u32::from_le_bytes(x.try_into().unwrap()) as usize);
     let (Some(n), Some(ntri), Some(nremap)) = (u16at(0), u32at(4), u32at(8)) else { return (vec![], 0) };
@@ -744,13 +748,17 @@ pub fn decode_meshlets(ib: &[u8], vertex_count: usize) -> (Vec<u32>, usize) {
         let mut tri = [0u32; 3];
         let mut ok = true;
         for (k, sh) in [0u32, 7, 14].iter().enumerate() {
-            let r = base + ((w >> sh) & 0x7f) as usize;
+            let local = ((w >> sh) & 0x7f) as usize;
+            if preserve_indices && local >= 1 + (u16at(0x0c + 16 * ml).unwrap_or(0) & 0x7f) {
+                ok = false;
+            }
+            let r = base + local;
             match if r < nremap { u16at(rem0 + 2 * r) } else { None } {
                 Some(v) if v < vertex_count => tri[k] = v as u32,
                 _ => ok = false,
             }
         }
-        if ok && tri[0] != tri[1] && tri[1] != tri[2] && tri[0] != tri[2] {
+        if ok && (preserve_indices || tri[0] != tri[1] && tri[1] != tri[2] && tri[0] != tri[2]) {
             idx.extend_from_slice(&tri);
         } else {
             dropped += 1;
@@ -761,6 +769,47 @@ pub fn decode_meshlets(ib: &[u8], vertex_count: usize) -> (Vec<u32>, usize) {
 
 /// Decode a full mesh from a mesh blob and its meshlet index buffer.
 pub fn decode_mesh(blob: &[u8], h: &MeshBlobHeader, ib: &[u8]) -> Mesh {
+    decode_mesh_with(blob, h, ib, true)
+}
+
+/// Read stored packed geometry without repair or virtual cable geometry.
+/// Unlike the preview decoder, an incomplete stream is a hard error.
+pub(crate) fn decode_mesh_strict(blob: &[u8], h: &MeshBlobHeader, ib: &[u8]) -> anyhow::Result<Mesh> {
+    use anyhow::ensure;
+    ensure!(!h.float_positions, "float-position and shader-expanded geometry is outside strict export");
+    let mode = blob.get(0x6c..0x70).map(|x| u32::from_le_bytes(x.try_into().unwrap()));
+    ensure!(matches!(mode, Some(0..=2)), "missing or unknown stored position-axis order");
+    let vertices = h.vertex_count_guess.unwrap_or(0) as usize;
+    ensure!(vertices > 0 && vertices <= 65_536 && blob.len() >= 0x80 + 8 * vertices,
+        "incomplete packed position stream");
+    ensure!(h.sections.iter().all(|&(_, offset, _)| (offset as usize) < blob.len()), "vertex stream is out of range");
+
+    ensure!(ib.len() >= 12, "incomplete meshlet header");
+    let count = u16::from_le_bytes(ib[..2].try_into().unwrap()) as u64;
+    let triangles = u32::from_le_bytes(ib[4..8].try_into().unwrap()) as u64;
+    let remaps = u32::from_le_bytes(ib[8..12].try_into().unwrap()) as u64;
+    ensure!(count > 0 && triangles > 0 && remaps > 0 && 12 + 16 * count + 4 * triangles + 2 * remaps <= ib.len() as u64,
+        "incomplete meshlet buffers");
+
+    let mesh = decode_mesh_with(blob, h, ib, false);
+    ensure!(mesh.positions.len() == vertices && mesh.positions.iter().flatten().all(|v| v.is_finite()),
+        "invalid packed position stream");
+    ensure!(mesh.indices.len() as u64 == 3 * triangles && mesh.dropped == 0, "invalid meshlet triangle indices");
+    if h.sections.iter().any(|s| s.0 == 2) {
+        ensure!(mesh.normals.as_ref().is_some_and(|n| n.len() == vertices &&
+            n.iter().all(|p| p.iter().all(|k| k.is_finite()) && p.iter().any(|&k| k != 0.0))),
+            "stored normal stream is invalid or unsupported");
+    }
+    for &(slot, _, _) in &h.sections {
+        if UV_SLOTS.contains(&slot) {
+            ensure!(mesh.uvs.iter().any(|(s, uv)| *s == slot && uv.len() == vertices && uv.iter().flatten().all(|v| v.is_finite())),
+                "invalid or unsupported UV stream {slot}");
+        }
+    }
+    Ok(mesh)
+}
+
+fn decode_mesh_with(blob: &[u8], h: &MeshBlobHeader, ib: &[u8], repair: bool) -> Mesh {
     let mut positions = decode_positions(blob, h);
     let v = positions.len();
     let stream = |slot: u32| h.sections.iter().find(|s| s.0 == slot).map(|s| (s.1 as usize, s.2));
@@ -798,7 +847,7 @@ pub fn decode_mesh(blob: &[u8], h: &MeshBlobHeader, ib: &[u8]) -> Mesh {
         .filter(|s| s.1 == 0x26)
         .and_then(|s| blob.get(s.0..s.0 + 4 * v))
         .map(|b| b.chunks_exact(4).map(|c| [c[0], c[1], c[2], c[3]]).collect());
-    let (mut indices, dropped) = decode_meshlets(ib, v);
+    let (mut indices, dropped) = decode_meshlets_with(ib, v, !repair);
     // Stream 8 is sized per vertex: the next section's offset (or the blob
     // end) minus this one, over the vertex count, gives its width.
     let width = |slot: u32| -> usize {
@@ -859,7 +908,7 @@ pub fn decode_mesh(blob: &[u8], h: &MeshBlobHeader, ib: &[u8]) -> Mesh {
     // shares a position, so the stored ribbons have zero width. Widen them
     // here into two crossed ribbons (horizontal and vertical) so the wire is
     // visible without the cable shader.
-    if h.float_positions {
+    if repair && h.float_positions {
         let dir: Option<Vec<[f32; 3]>> = stream(2).filter(|s| s.1 == 0x63).and_then(|s| blob.get(s.0..s.0 + 12 * v)).map(|b| {
             b.chunks_exact(12).map(|c| [f32le(c, 0), f32le(c, 4), f32le(c, 8)]).collect()
         });
@@ -966,7 +1015,8 @@ pub fn decode_mesh(blob: &[u8], h: &MeshBlobHeader, ib: &[u8]) -> Mesh {
     // position-edge BFS for all-invalid clusters) and rebuild invalid normals
     // across UV/meshlet seams from all oriented neighbor faces.
     let (flipped, rebuilt_normals) = match normals.as_mut() {
-        Some(n) => orient_and_rebuild_normals(&positions, n, &mut indices, &invalid),
+        Some(n) if repair => orient_and_rebuild_normals(&positions, n, &mut indices, &invalid),
+        Some(_) => (0, 0),
         None => (0, 0),
     };
     let tangents = stream(11).filter(|s| s.1 == 0x27).and_then(|s| blob.get(s.0..s.0 + 4 * v)).map(|b| {
